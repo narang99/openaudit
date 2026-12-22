@@ -31,11 +31,11 @@ Needs the fixed post-MLP norm scale on models that have that norm (see neurons.p
 
   export NEURON_POST_SCALE=fixed NEURON_FIXED_SCALE=runs/neuron-post-scale.safetensors
   .venv/bin/python eval/train_neuron_correction.py --autocast --mode recon --init runs/neuron-fits-k64-fixed/recon \\
-      --fvu-tokens 1024 --out runs/neuron-kl-k64-fixed/recon
+      --out runs/neuron-kl-k64-fixed/recon
 
-Our runs used --fvu-tokens 1024: the FVU term on a random 1,024 of the ~4,096 tokens of each forward pass (the KL
-term always uses all of them). The default is every token, as in the paper. With it, 2,000 steps (33M tokens) took
-about 1.7 h on one RTX PRO 6000 with --autocast, at 38 GB.
+2,000 steps (33M tokens) take about 1.7 h on one RTX PRO 6000 with --autocast, at 40 GB. Our runs computed the FVU
+term on a random 1,024 of the ~4,096 tokens of each forward pass. In a 5-step test that saved 4% of the time and no
+memory, so this version uses every token, as the paper does.
 """
 
 from __future__ import annotations
@@ -289,16 +289,6 @@ def validation_kl(
 # --- One training step --------------------------------------------------------------------------------------
 
 
-def fvu_sample(tokens: Tokens, bos: int, n_tokens: int) -> Positions:
-    """Real (non-BOS) tokens for the per-layer error: all of them (n_tokens = 0), or `n_tokens` at random."""
-    real = tokens.ne(bos)
-    if not n_tokens:
-        return real
-    picked = real.flatten().nonzero()[:, 0]
-    picked = picked[torch.randperm(len(picked), device=picked.device)[:n_tokens]]
-    return torch.zeros_like(real).flatten().index_fill_(0, picked, True).view_as(real)
-
-
 def layer_fvu(out: MlpOutput, target: MlpOutput) -> Tensor:
     """Fraction of variance unexplained: squared error over the target's variance around its mean, over tokens."""
     return (out.float() - target).pow(2).sum() / (target - target.mean(0)).pow(2).sum()
@@ -435,13 +425,6 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--batch", type=int, default=4, help="Windows per forward pass")
     ap.add_argument("--accum", type=int, default=4, help="Forward passes per step")
     ap.add_argument(
-        "--fvu-tokens",
-        type=int,
-        default=0,
-        help="Compute the FVU term on this many random tokens per forward pass, not all of them (default 0: all). "
-        "Our runs used 1024",
-    )
-    ap.add_argument(
         "--autocast", action="store_true", help="Neurons in bfloat16 in training (validation stays in float32)"
     )
     ap.add_argument("--recompute", action="store_true", help="Checkpoint each block: less memory, slower")
@@ -515,11 +498,9 @@ def backward_micro_batch(training: Training, tokens: Tokens, args: argparse.Name
     """Accumulate one forward pass's share of the step's gradient. Returns its FVU and KL."""
     model, scale = training.model, 1 / args.accum
     clean, mlp_inputs, mlp_outputs = mlp_activations(model, tokens)
-    # The FVU term runs on a random sample of tokens with --fvu-tokens N, not on every token: cheaper, and an average
-    # over tokens needs only a sample. By default (0) it uses every real token. The KL term always uses all tokens.
-    sample = fvu_sample(tokens, model.tokenizer.bos_token_id, args.fvu_tokens)
-    mlp_inputs = [x[sample] for x in mlp_inputs]
-    mlp_outputs = [y[sample] for y in mlp_outputs]
+    real = tokens.ne(model.tokenizer.bos_token_id)  # the FVU term skips BOS, as error_stats.py does
+    mlp_inputs = [x[real] for x in mlp_inputs]
+    mlp_outputs = [y[real] for y in mlp_outputs]
     fvu = backward_reconstruction_loss(
         training.neurons, training.corrections, mlp_inputs, mlp_outputs, scale, training.autocast
     )

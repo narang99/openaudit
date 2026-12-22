@@ -20,7 +20,6 @@ from train_neuron_correction import (  # noqa: E402
     Correction,
     NeuronWeights,
     corrected_output,
-    fvu_sample,
     kl_sum,
     layer_fvu,
     learning_rate,
@@ -126,16 +125,6 @@ def test_scored_positions_skip_predictions_of_bos():
     tokens = torch.tensor([[2, 5, 6, 2, 7, 8]])
     # Position i predicts token i + 1. Position 2 predicts BOS, and the last position predicts nothing.
     assert scored_positions(tokens, bos).tolist() == [[True, True, False, True, True, False]]
-
-
-def test_fvu_sample_picks_real_tokens_only():
-    bos = 2
-    tokens = torch.tensor([[2, 5, 6, 7, 2, 8, 9, 4]])
-    assert fvu_sample(tokens, bos, 0).equal(tokens.ne(bos))
-    torch.manual_seed(0)
-    picked = fvu_sample(tokens, bos, 3)
-    assert int(picked.sum()) == 3
-    assert not (picked & tokens.eq(bos)).any()
 
 
 def test_learning_rate_warms_up_then_decays_to_zero():
