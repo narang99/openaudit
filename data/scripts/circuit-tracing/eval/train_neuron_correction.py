@@ -190,19 +190,26 @@ def corrected_output(weights: NeuronWeights, correction: Correction, mlp_input: 
     return correction(neuron_output, x)
 
 
+def replaced_mlp(weights: NeuronWeights, correction: Correction, x: MlpInput) -> MlpOutput:
+    return corrected_output(weights, correction, x).to(x.dtype)
+
+
 @contextmanager
 def replaced_mlps(model: Any, neurons: list[NeuronWeights], corrections: list[Correction], recompute: bool = False):
     """Every MLP (with its post-norm) computes its replacement while the context is open.
 
+    The blocks' methods are replaced on the objects themselves: an instance attribute hides the class method, and
+    deleting it on exit brings the class method back. The exit runs even on an error, so the model is never left
+    replaced.
+
     recompute: checkpoint each block. It needs far less memory and one more forward pass.
     """
-    for block, layer_neurons, correction in zip(model.blocks, neurons, corrections):
-        # Instance attributes shadow the class methods. Deleting them on exit restores the model.
-        block.apply_mlp = lambda x, n=layer_neurons, c=correction: corrected_output(n, c, x).to(x.dtype)
+    for block, weights, correction in zip(model.blocks, neurons, corrections):
+        block.apply_mlp = partial(replaced_mlp, weights, correction)
         if recompute:
-            block.forward = lambda *a, f=type(block).forward, b=block, **k: checkpoint(
-                f, b, *a, use_reentrant=False, **k
-            )
+            # Checkpoint the block's original forward (the class's), not block.forward, which is this wrapper.
+            original_forward = partial(type(block).forward, block)
+            block.forward = partial(checkpoint, original_forward, use_reentrant=False)
     try:
         yield
     finally:

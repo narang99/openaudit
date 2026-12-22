@@ -23,6 +23,7 @@ from train_neuron_correction import (  # noqa: E402
     kl_sum,
     layer_fvu,
     learning_rate,
+    replaced_mlps,
     scored_positions,
     sparse_neuron_output,
 )
@@ -190,3 +191,38 @@ def test_sparse_neuron_output_gradient_flows_through_the_kept_neurons_only():
     kept = set(a[0].abs().argsort(descending=True)[:2].tolist())
     rows_with_grad = {i for i in range(w.W_out.shape[0]) if w.W_out.grad[i].abs().sum() > 0}
     assert rows_with_grad == kept
+
+
+class ToyBlock(torch.nn.Module):
+    """Stands in for a TransformerLens block: forward adds apply_mlp's output to the residual stream."""
+
+    def apply_mlp(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.zeros_like(x)
+
+    def forward(self, residual: torch.Tensor) -> torch.Tensor:
+        return residual + self.apply_mlp(residual)
+
+
+@pytest.mark.parametrize("recompute", [False, True])
+def test_replaced_mlps_swaps_the_mlp_and_restores_it(recompute):
+    model = SimpleNamespace(blocks=[ToyBlock(), ToyBlock()])
+    weights = [toy_neurons(post_norm=False) for _ in model.blocks]
+    corrections = [Correction("linear", random_start(layer), device="cpu") for layer in range(2)]
+    x = torch.randn(3, D, generator=torch.Generator().manual_seed(4), requires_grad=True)
+    with replaced_mlps(model, weights, corrections, recompute=recompute):
+        out = model.blocks[1](model.blocks[0](x))
+        out.sum().backward()
+    after_first = x + corrections[0](None, x)
+    assert torch.allclose(out, after_first + corrections[1](None, after_first), atol=1e-5)
+    assert corrections[0].W_skip.grad is not None and corrections[1].W_skip.grad is not None
+    assert all("apply_mlp" not in vars(b) and "forward" not in vars(b) for b in model.blocks)
+    assert torch.equal(model.blocks[0](x), x)
+
+
+def test_replaced_mlps_restores_the_model_after_an_error():
+    model = SimpleNamespace(blocks=[ToyBlock()])
+    correction = Correction("linear", random_start(), device="cpu")
+    with pytest.raises(RuntimeError):
+        with replaced_mlps(model, [toy_neurons(post_norm=False)], [correction], recompute=True):
+            raise RuntimeError("out of memory")
+    assert "apply_mlp" not in vars(model.blocks[0]) and "forward" not in vars(model.blocks[0])
