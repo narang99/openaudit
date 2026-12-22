@@ -24,7 +24,7 @@ Both give the same forward values; only the edges into neuron features differ.
 Optional linear correction (the paper's "recon+skip", App. A.1): out = y W_recon + x W_skip + b, with
 y the neuron reconstruction and x the MLP's input, fit per layer (fit_neuron_correction.py). The skip
 term is linear in x, so attribution passes through it exactly; b is a constant. We fit it by least
-squares on the reconstruction only; the paper also adds a KL term on the model's output (TODO).
+squares on the reconstruction only; train_neuron_correction.py adds the paper's KL term on the model's output.
 
 `blend` (a test of the scores, not a replacement): decode() adds blend * (true MLP output -
 reconstruction) as a constant, so the error node shrinks to (1 - blend) of its size while the

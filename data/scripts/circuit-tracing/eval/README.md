@@ -6,8 +6,8 @@ unpruned graph.
 - `neurons.py`: the neuron baseline, which needs no training. Gemma 2 2B's MLP neurons, split by sign
   and sparsified to the top k=64 per layer and token, following Shabalin & Piotrowski
   ([arXiv 2610.24521](https://arxiv.org/abs/2610.24521)). Same hooks as the transcoders. Its
-  optional linear correction (the paper's "recon+skip", without its KL term) is fit by
-  `fit_neuron_correction.py`.
+  optional linear correction (the paper's "recon+skip") is fit by `fit_neuron_correction.py`, without
+  the paper's KL term, or trained with it by `train_neuron_correction.py`.
 - `scores.py`: replacement and completeness scores, as circuit-tracer's `compute_graph_scores`, for any
   set of error nodes (MLP errors, Lorsa errors, or both), with the error share per node group.
   `tests/test_scores.py` checks it against circuit-tracer.
@@ -50,5 +50,6 @@ per-prompt `scores.jsonl` and `summary.json` with means per part, category and l
 .venv/bin/python eval/run_eval.py --replacement transcoders:runs/plt+transcoders:runs/lorsa --out runs/eval/plt-lorsa
 .venv/bin/python eval/recon_ev.py --replacement neurons --replacement transcoders:runs/plt
 .venv/bin/python -m pytest eval/tests/test_neurons.py           # needs a GPU
+.venv/bin/python -m pytest eval/tests/test_train_neuron_correction.py   # needs a GPU
 pytest eval/tests/test_scores.py                                # in a venv with circuit-tracer
 ```
