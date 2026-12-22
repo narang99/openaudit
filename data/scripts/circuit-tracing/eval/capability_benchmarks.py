@@ -16,8 +16,10 @@ computes what neurons.py computes.
 
 Every prompt starts with BOS, which Gemma needs (the ranges code was written for Qwen, which has none).
 
-The model is Hugging Face's Gemma, not TransformerLens's. TransformerLens centres the logits before Gemma's final
-softcap, which changes the probabilities: the KL of the intact models is 0.10 between the two. Both KLs are printed.
+The model is Hugging Face's Gemma, not the eval's. The eval loads Gemma through llamascopium, whose loader keeps
+TransformerLens's center_unembed on (TransformerLens's own from_pretrained turns it off for a logit cap). It centres
+the logits before Gemma's final softcap, which changes the probabilities: the KL of the intact models is 0.10 between
+the two. Both KLs are printed.
 """
 
 from __future__ import annotations
@@ -168,10 +170,11 @@ def pile_windows(tokenizer: Any, n: int = 32, ctx: int = 1024) -> Int[Tensor, "w
 
 
 def next_token_log_probs(model: Any, tokens: Int[Tensor, "1 pos"], scored: Bool[Tensor, " pos"]) -> list[Tensor]:
-    """Next-token log-probs as Gemma computes them, and as OpenAudit's evals (TransformerLens) do.
+    """Next-token log-probs as Gemma computes them, and as OpenAudit's evals do.
 
-    TransformerLens subtracts the mean over the vocabulary from the logits. That is harmless before a softmax, but
-    Gemma caps its logits with a tanh first, so the probabilities change.
+    The evals' model (llamascopium's TransformerLens loader, with center_unembed) subtracts the mean over the vocabulary
+    from the logits. That is harmless before a softmax, but Gemma caps its logits with a tanh first, so the
+    probabilities change.
     """
     hidden = model.model(input_ids=tokens, use_cache=False).last_hidden_state[0, :-1][scored]
     logits, cap = hidden.float() @ model.lm_head.weight.float().T, model.config.final_logit_softcapping
