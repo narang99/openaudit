@@ -115,35 +115,83 @@ class Correction(nn.Module):
         return {name: tensors[name].contiguous() for name in ("W_recon", "W_skip", "b")}
 
 
-def sparse_neuron_output(neurons: Any, mlp_input: MlpInput) -> MlpOutput:
+@dataclass
+class NeuronWeights:
+    """One layer's weights for the top-k neuron output: the model's own MLP, its norms, and k.
+
+    The tensors are references to the model's weights, in its dtype. sparse_neuron_output computes in float32.
+    """
+
+    W_gate: Float[Tensor, "d_model d_mlp"]
+    W_in: Float[Tensor, "d_model d_mlp"]
+    b_in: Float[Tensor, " d_mlp"]
+    W_out: Float[Tensor, "d_mlp d_model"]
+    act_fn: Callable[[Tensor], Tensor]
+    ln_in_w: Float[Tensor, " d_model"] | None
+    """The pre-MLP norm's weight. None if it is folded into W_gate and W_in."""
+    fixed_scale: float | None
+    """The post-MLP norm's 1/rms, as a fixed number per layer (neurons.py, POST_SCALE). None: no post-MLP norm."""
+    ln_post_w: Float[Tensor, " d_model"] | None
+    """The post-MLP norm's weight. None: no post-MLP norm, or it is folded in."""
+    k: int
+
+    @classmethod
+    def from_replacement(cls, neurons: Any) -> NeuronWeights:
+        """Read the weights from neurons.py's NeuronReplacement, so that both use the same norms and scale."""
+        if neurons.post_norm:
+            assert neurons.fixed_scale is not None, "set NEURON_POST_SCALE=fixed and NEURON_FIXED_SCALE"
+        mlp = neurons.mlp
+        return cls(
+            W_gate=mlp.W_gate,
+            W_in=mlp.W_in,
+            b_in=mlp.b_in,
+            W_out=mlp.W_out,
+            act_fn=neurons.act_fn,
+            ln_in_w=neurons.ln_in_w,
+            fixed_scale=neurons.fixed_scale if neurons.post_norm else None,
+            ln_post_w=neurons.ln_post_w,
+            k=min(neurons.cfg.top_k, neurons.d_mlp),
+        )
+
+
+def neuron_weights(model: Any, top_k: int) -> list[NeuronWeights]:
+    from neurons import NeuronReplacement
+
+    return [
+        NeuronWeights.from_replacement(NeuronReplacement(model, layer, top_k=top_k))
+        for layer in range(model.cfg.n_layers)
+    ]
+
+
+def sparse_neuron_output(weights: NeuronWeights, mlp_input: MlpInput) -> MlpOutput:
     """The top-k neuron reconstruction before the correction, with the true gradient.
 
     Same value as NeuronReplacement's decode(encode(x)) without a correction. NeuronReplacement's own gradient is
     made for attribution (it splits the gate-times-up product between the two), so training cannot use it.
     """
-    mlp = neurons.mlp
     x = mlp_input.float()
-    if neurons.ln_in_w is not None:
-        x = x * neurons.ln_in_w.float()
-    activations = neurons.act_fn(x @ mlp.W_gate.float()) * (x @ mlp.W_in.float()) + mlp.b_in.float()
-    k = min(neurons.cfg.top_k, neurons.d_mlp)
+    if weights.ln_in_w is not None:
+        x = x * weights.ln_in_w.float()
+    activations = weights.act_fn(x @ weights.W_gate.float()) * (x @ weights.W_in.float()) + weights.b_in.float()
     in_top_k = torch.zeros_like(activations, dtype=torch.bool)
-    in_top_k.scatter_(-1, activations.detach().abs().topk(k, dim=-1).indices, True)
-    y = (activations * in_top_k) @ mlp.W_out.float()
-    if neurons.post_norm:
-        y = y * neurons.fixed_scale
-    return y * neurons.ln_post_w.float() if neurons.ln_post_w is not None else y
+    in_top_k.scatter_(-1, activations.detach().abs().topk(weights.k, dim=-1).indices, True)
+    y = (activations * in_top_k) @ weights.W_out.float()
+    if weights.fixed_scale is not None:
+        y = y * weights.fixed_scale
+    if weights.ln_post_w is not None:
+        y = y * weights.ln_post_w.float()
+    return y
 
 
-def corrected_output(neurons: Any, correction: Correction, mlp_input: MlpInput) -> MlpOutput:
+def corrected_output(weights: NeuronWeights, correction: Correction, mlp_input: MlpInput) -> MlpOutput:
     """The replaced MLP: top-k neurons, then the correction. The post-MLP norm is included."""
     x = mlp_input.float()
-    neuron_output = None if correction.mode == "linear" else sparse_neuron_output(neurons, x)
+    neuron_output = None if correction.mode == "linear" else sparse_neuron_output(weights, x)
     return correction(neuron_output, x)
 
 
 @contextmanager
-def replaced_mlps(model: Any, neurons: list[Any], corrections: list[Correction], recompute: bool = False):
+def replaced_mlps(model: Any, neurons: list[NeuronWeights], corrections: list[Correction], recompute: bool = False):
     """Every MLP (with its post-norm) computes its replacement while the context is open.
 
     recompute: checkpoint each block. It needs far less memory and one more forward pass.
@@ -205,7 +253,9 @@ def scored_positions(tokens: Tokens, bos: int) -> Positions:
 
 
 @torch.no_grad()
-def validation_kl(model: Any, neurons: list[Any], corrections: list[Correction], windows: Tokens, batch: int) -> float:
+def validation_kl(
+    model: Any, neurons: list[NeuronWeights], corrections: list[Correction], windows: Tokens, batch: int
+) -> float:
     """Mean KL per scored position over the validation windows."""
     total = n = 0.0
     n_layers = model.cfg.n_layers
@@ -238,7 +288,7 @@ def layer_fvu(out: MlpOutput, target: MlpOutput) -> Tensor:
 
 
 def backward_reconstruction_loss(
-    neurons: list[Any],
+    neurons: list[NeuronWeights],
     corrections: list[Correction],
     mlp_inputs: list[MlpInput],
     mlp_outputs: list[MlpOutput],
@@ -263,7 +313,7 @@ def backward_reconstruction_loss(
 
 def backward_kl_loss(
     model: Any,
-    neurons: list[Any],
+    neurons: list[NeuronWeights],
     corrections: list[Correction],
     tokens: Tokens,
     clean: Residual,
@@ -382,7 +432,7 @@ class Training:
     """What every training step uses: the model, its neurons, and the corrections with their optimizers."""
 
     model: Any
-    neurons: list[Any]
+    neurons: list[NeuronWeights]
     corrections: list[Correction]
     optimizers: list[torch.optim.Optimizer]
     autocast: Autocast
@@ -410,14 +460,9 @@ def frozen_model(name: str) -> Any:
 
 
 def start_training(args: argparse.Namespace) -> Training:
-    from neurons import NeuronReplacement
-
     model = frozen_model(args.model)
     n_layers, d_model = model.cfg.n_layers, model.cfg.d_model
-    neurons = [NeuronReplacement(model, layer, top_k=args.top_k) for layer in range(n_layers)]
-    assert all(n.fixed_scale is not None for n in neurons if n.post_norm), (
-        "set NEURON_POST_SCALE=fixed and NEURON_FIXED_SCALE"
-    )
+    neurons = neuron_weights(model, args.top_k)
     corrections = start_corrections(args.init, args.mode, n_layers, d_model)
     autocast = partial(torch.autocast, "cuda", dtype=torch.bfloat16, enabled=args.autocast)
     return Training(model, neurons, corrections, optimizers(trained_params(corrections), args.lr), autocast)

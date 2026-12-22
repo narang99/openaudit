@@ -18,11 +18,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from train_neuron_correction import (  # noqa: E402
     TRAINED,
     Correction,
+    NeuronWeights,
     fvu_sample,
     kl_sum,
     layer_fvu,
     learning_rate,
     scored_positions,
+    sparse_neuron_output,
 )
 
 D = 4
@@ -145,3 +147,46 @@ def test_learning_rate_warms_up_then_decays_to_zero():
         learning_rate(s + 1, peak, warmup, steps) <= learning_rate(s, peak, warmup, steps) for s in range(10, 110)
     )
     assert not math.isnan(learning_rate(5, peak, warmup, warmup))
+
+
+def toy_neurons(post_norm: bool, k: int = 3, d_mlp: int = 6) -> NeuronWeights:
+    g = torch.Generator().manual_seed(1)
+    return NeuronWeights(
+        W_gate=torch.randn(D, d_mlp, generator=g),
+        W_in=torch.randn(D, d_mlp, generator=g),
+        b_in=torch.randn(d_mlp, generator=g),
+        W_out=torch.randn(d_mlp, D, generator=g),
+        act_fn=torch.nn.functional.gelu,
+        ln_in_w=torch.rand(D, generator=g) + 0.5,
+        fixed_scale=0.37 if post_norm else None,
+        ln_post_w=torch.rand(D, generator=g) + 0.5 if post_norm else None,
+        k=k,
+    )
+
+
+@pytest.mark.parametrize("post_norm", [True, False])
+def test_sparse_neuron_output_keeps_the_top_k_neurons(post_norm):
+    """Gated activations, the k largest by size kept, the down projection, then the post-norm scale and weight."""
+    w = toy_neurons(post_norm)
+    x = torch.randn(5, D, generator=torch.Generator().manual_seed(2))
+    z = x * w.ln_in_w
+    a = torch.nn.functional.gelu(z @ w.W_gate) * (z @ w.W_in) + w.b_in
+    want = torch.zeros(5, D)
+    for token in range(5):
+        kept = a[token].abs().argsort(descending=True)[: w.k]
+        want[token] = a[token, kept] @ w.W_out[kept]
+    if post_norm:
+        want = want * 0.37 * w.ln_post_w
+    assert torch.allclose(sparse_neuron_output(w, x), want, atol=1e-5)
+
+
+def test_sparse_neuron_output_gradient_flows_through_the_kept_neurons_only():
+    w = toy_neurons(post_norm=True, k=2)
+    w.W_out = w.W_out.clone().requires_grad_(True)
+    x = torch.randn(1, D, generator=torch.Generator().manual_seed(3))
+    sparse_neuron_output(w, x).sum().backward()
+    z = x * w.ln_in_w
+    a = torch.nn.functional.gelu(z @ w.W_gate) * (z @ w.W_in) + w.b_in
+    kept = set(a[0].abs().argsort(descending=True)[:2].tolist())
+    rows_with_grad = {i for i in range(w.W_out.shape[0]) if w.W_out.grad[i].abs().sum() > 0}
+    assert rows_with_grad == kept

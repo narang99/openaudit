@@ -58,27 +58,27 @@ def setup(tmp_path_factory):
 
 @pytest.mark.parametrize("layer", [0, 12, 25])
 def test_training_forward_matches_the_eval_module(setup, layer):
-    from train_neuron_correction import corrected_output
+    from train_neuron_correction import NeuronWeights, corrected_output
 
     model, eval_modules, corrections = setup
     hook = f"blocks.{layer}.ln2.hook_normalized"
     _, cache = model.run_with_cache(PROMPT, names_filter=[hook])
     want = eval_modules[layer].decode(eval_modules[layer].encode(cache[hook]))
     with torch.no_grad():
-        got = corrected_output(eval_modules[layer], corrections[layer], cache[hook])
+        got = corrected_output(NeuronWeights.from_replacement(eval_modules[layer]), corrections[layer], cache[hook])
     assert torch.allclose(got, want, rtol=1e-4, atol=1e-4 * want.abs().max().item())
 
 
 def test_kl_matches_error_stats_substitution(setup):
     """The training KL equals the KL of splicing the eval modules into every layer, as error_stats.py does."""
-    from train_neuron_correction import kl_sum, replaced_mlps, scored_positions
+    from train_neuron_correction import NeuronWeights, kl_sum, replaced_mlps, scored_positions
 
     model, eval_modules, corrections = setup
     n_layers = model.cfg.n_layers
     tokens = model.to_tokens(PROMPT)
     scored = scored_positions(tokens, model.tokenizer.bos_token_id)
     with torch.no_grad():
-        with replaced_mlps(model, eval_modules, corrections):
+        with replaced_mlps(model, [NeuronWeights.from_replacement(m) for m in eval_modules], corrections):
             replaced = model(tokens, stop_at_layer=n_layers)
         got = float(kl_sum(model, model(tokens, stop_at_layer=n_layers), replaced, scored))
 
@@ -106,12 +106,11 @@ def test_kl_gradient_matches_finite_differences(setup, layer):
     Every neuron is kept here. Under top-k a small move can swap which neurons are kept, and the KL jumps where no
     gradient sees it (with the kept set held fixed, top-k gradients match to 0.1% as well).
     """
-    from neurons import NeuronReplacement
-    from train_neuron_correction import Correction, kl_sum, replaced_mlps, scored_positions
+    from train_neuron_correction import Correction, kl_sum, neuron_weights, replaced_mlps, scored_positions
 
     model, _, corrections = setup
     n_layers = model.cfg.n_layers
-    all_neurons = [NeuronReplacement(model, l, top_k=model.cfg.d_mlp) for l in range(n_layers)]
+    all_neurons = neuron_weights(model, top_k=model.cfg.d_mlp)
     tokens = model.to_tokens(PROMPT)
     scored = scored_positions(tokens, model.tokenizer.bos_token_id)
     with torch.no_grad():
