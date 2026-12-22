@@ -9,8 +9,8 @@ unpruned graph.
   optional linear correction (the paper's "recon+skip") is fit by `fit_neuron_correction.py`, without
   the paper's KL term, or trained with it by `train_neuron_correction.py`.
 - `train_neuron_correction.py`: trains the neuron correction on FVU plus the model's output KL.
-  `compare_neuron_kl.py` compares the corrections with OpenAudit's published values.
-  `capability_benchmarks.py` scores the replaced models on MMLU, ARC, HellaSwag, WinoGrande, GSM8K and HumanEval.
+- `capability_benchmarks.py`: scores the replaced models on MMLU, ARC, HellaSwag, WinoGrande, GSM8K and
+  HumanEval. The benchmarks are in `capability/`, from [narang99/ranges](https://github.com/narang99/ranges).
 - `scores.py`: replacement and completeness scores, as circuit-tracer's `compute_graph_scores`, for any
   set of error nodes (MLP errors, Lorsa errors, or both), with the error share per node group.
   `tests/test_scores.py` checks it against circuit-tracer.
