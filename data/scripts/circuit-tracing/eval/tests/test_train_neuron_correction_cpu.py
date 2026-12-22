@@ -1,6 +1,6 @@
 """Checks of the KL trainer's parts that need no model, on small tensors. Runs on a CPU.
 
-  .venv/bin/python -m pytest eval/tests/test_train_neuron_correction_cpu.py
+.venv/bin/python -m pytest eval/tests/test_train_neuron_correction_cpu.py
 """
 
 from __future__ import annotations
@@ -30,8 +30,11 @@ D = 4
 
 def random_start(seed: int = 0) -> dict[str, torch.Tensor]:
     g = torch.Generator().manual_seed(seed)
-    return {"W_recon": torch.randn(D, D, generator=g), "W_skip": torch.randn(D, D, generator=g),
-            "b": torch.randn(D, generator=g)}
+    return {
+        "W_recon": torch.randn(D, D, generator=g),
+        "W_skip": torch.randn(D, D, generator=g),
+        "b": torch.randn(D, generator=g),
+    }
 
 
 @pytest.mark.parametrize("mode", sorted(TRAINED))
@@ -75,8 +78,9 @@ def test_layer_fvu_is_squared_error_over_variance():
 def toy_model(vocab: int = 7, d_model: int = D, cap: float = 3.0) -> SimpleNamespace:
     torch.manual_seed(0)
     unembed = torch.nn.Linear(d_model, vocab, bias=False)
-    return SimpleNamespace(unembed=unembed, ln_final=torch.nn.Identity(),
-                           cfg=SimpleNamespace(output_logits_soft_cap=cap))
+    return SimpleNamespace(
+        unembed=unembed, ln_final=torch.nn.Identity(), cfg=SimpleNamespace(output_logits_soft_cap=cap)
+    )
 
 
 def direct_kl(model, clean, replaced, scored):
@@ -137,5 +141,7 @@ def test_learning_rate_warms_up_then_decays_to_zero():
     assert learning_rate(10, peak, warmup, steps) == pytest.approx(peak)
     assert learning_rate(60, peak, warmup, steps) == pytest.approx(peak / 2)
     assert learning_rate(110, peak, warmup, steps) == pytest.approx(0.0, abs=1e-12)
-    assert all(learning_rate(s + 1, peak, warmup, steps) <= learning_rate(s, peak, warmup, steps) for s in range(10, 110))
+    assert all(
+        learning_rate(s + 1, peak, warmup, steps) <= learning_rate(s, peak, warmup, steps) for s in range(10, 110)
+    )
     assert not math.isnan(learning_rate(5, peak, warmup, warmup))

@@ -152,7 +152,9 @@ def replaced_mlps(model: Any, neurons: list[Any], corrections: list[Correction],
         # Instance attributes shadow the class methods. Deleting them on exit restores the model.
         block.apply_mlp = lambda x, n=layer_neurons, c=correction: corrected_output(n, c, x).to(x.dtype)
         if recompute:
-            block.forward = lambda *a, f=type(block).forward, b=block, **k: checkpoint(f, b, *a, use_reentrant=False, **k)
+            block.forward = lambda *a, f=type(block).forward, b=block, **k: checkpoint(
+                f, b, *a, use_reentrant=False, **k
+            )
     try:
         yield
     finally:
@@ -296,7 +298,9 @@ def start_corrections(init: Path | None, mode: str, n_layers: int, d_model: int)
     from neurons import correction_file, load_tensors
 
     default = {"W_recon": torch.eye(d_model), "W_skip": torch.zeros(d_model, d_model), "b": torch.zeros(d_model)}
-    return [Correction(mode, load_tensors(correction_file(init, layer)) if init else default) for layer in range(n_layers)]
+    return [
+        Correction(mode, load_tensors(correction_file(init, layer)) if init else default) for layer in range(n_layers)
+    ]
 
 
 def optimizers(params: list[nn.Parameter], lr: float) -> list[torch.optim.Optimizer]:
@@ -311,10 +315,22 @@ def training_windows(tokenizer: Any, ctx: int, batch: int) -> Iterator[Tokens]:
     """Packed windows from the Pile file that fit_neuron_correction.py uses."""
     from train import packed_windows
 
-    return iter(packed_windows({
-        "dataset": {"path": "monology/pile-uncopyrighted", "split": "train", "text_column": "text",
-                    "data_files": {"train": "train/29.jsonl.zst"}},
-        "context_size": ctx, "model_batch_size": batch, "num_workers": 1}, tokenizer))
+    return iter(
+        packed_windows(
+            {
+                "dataset": {
+                    "path": "monology/pile-uncopyrighted",
+                    "split": "train",
+                    "text_column": "text",
+                    "data_files": {"train": "train/29.jsonl.zst"},
+                },
+                "context_size": ctx,
+                "model_batch_size": batch,
+                "num_workers": 1,
+            },
+            tokenizer,
+        )
+    )
 
 
 def validation_windows(tokenizer: Any) -> Tokens:
@@ -346,8 +362,12 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--ctx", type=int, default=1024)
     ap.add_argument("--batch", type=int, default=4, help="Windows per forward pass")
     ap.add_argument("--accum", type=int, default=4, help="Forward passes per step")
-    ap.add_argument("--fvu-tokens", type=int, default=1024, help="Tokens per forward pass for the per-layer error (0: all)")
-    ap.add_argument("--autocast", action="store_true", help="Neurons in bfloat16 in training (validation stays in float32)")
+    ap.add_argument(
+        "--fvu-tokens", type=int, default=1024, help="Tokens per forward pass for the per-layer error (0: all)"
+    )
+    ap.add_argument(
+        "--autocast", action="store_true", help="Neurons in bfloat16 in training (validation stays in float32)"
+    )
     ap.add_argument("--recompute", action="store_true", help="Checkpoint each block: less memory, slower")
     ap.add_argument("--val-every", type=int, default=100)
     ap.add_argument("--no-save", action="store_true", help="Only log (learning rate pilots)")
@@ -380,7 +400,9 @@ def frozen_model(name: str) -> Any:
     """Gemma in TransformerLens, in bfloat16, with no gradients for its own weights."""
     from llamascopium import LanguageModelConfig, load_model
 
-    model = load_model(LanguageModelConfig(model_name=name, device="cuda", dtype=torch.bfloat16, backend="transformer_lens"))
+    model = load_model(
+        LanguageModelConfig(model_name=name, device="cuda", dtype=torch.bfloat16, backend="transformer_lens")
+    )
     model.eval()
     for p in model.parameters():
         p.requires_grad_(False)
@@ -393,7 +415,9 @@ def start_training(args: argparse.Namespace) -> Training:
     model = frozen_model(args.model)
     n_layers, d_model = model.cfg.n_layers, model.cfg.d_model
     neurons = [NeuronReplacement(model, layer, top_k=args.top_k) for layer in range(n_layers)]
-    assert all(n.fixed_scale is not None for n in neurons if n.post_norm), "set NEURON_POST_SCALE=fixed and NEURON_FIXED_SCALE"
+    assert all(n.fixed_scale is not None for n in neurons if n.post_norm), (
+        "set NEURON_POST_SCALE=fixed and NEURON_FIXED_SCALE"
+    )
     corrections = start_corrections(args.init, args.mode, n_layers, d_model)
     autocast = partial(torch.autocast, "cuda", dtype=torch.bfloat16, enabled=args.autocast)
     return Training(model, neurons, corrections, optimizers(trained_params(corrections), args.lr), autocast)
@@ -410,7 +434,9 @@ def mlp_activations(model: Any, tokens: Tokens) -> tuple[Residual, list[MlpInput
     def catch(value: Tensor, hook: Any) -> None:
         caught[hook.name] = value
 
-    clean = model.run_with_hooks(tokens, stop_at_layer=n_layers, fwd_hooks=[(h, catch) for h in input_hooks + output_hooks])
+    clean = model.run_with_hooks(
+        tokens, stop_at_layer=n_layers, fwd_hooks=[(h, catch) for h in input_hooks + output_hooks]
+    )
     return clean, [caught[h] for h in input_hooks], [caught[h] for h in output_hooks]
 
 
@@ -421,13 +447,24 @@ def backward_micro_batch(training: Training, tokens: Tokens, args: argparse.Name
     sample = fvu_sample(tokens, model.tokenizer.bos_token_id, args.fvu_tokens)
     mlp_inputs = [x[sample] for x in mlp_inputs]
     mlp_outputs = [y[sample] for y in mlp_outputs]
-    fvu = backward_reconstruction_loss(training.neurons, training.corrections, mlp_inputs, mlp_outputs, scale,
-                                       training.autocast)
+    fvu = backward_reconstruction_loss(
+        training.neurons, training.corrections, mlp_inputs, mlp_outputs, scale, training.autocast
+    )
     del mlp_inputs, mlp_outputs
     if not args.kl_weight:
         return fvu, 0.0
-    kl = backward_kl_loss(model, training.neurons, training.corrections, tokens, clean, fvu, args.kl_weight, scale,
-                          training.autocast, args.recompute)
+    kl = backward_kl_loss(
+        model,
+        training.neurons,
+        training.corrections,
+        tokens,
+        clean,
+        fvu,
+        args.kl_weight,
+        scale,
+        training.autocast,
+        args.recompute,
+    )
     return fvu, kl
 
 
@@ -464,8 +501,13 @@ class TrainLog:
         self.tokens = 0
 
     def validation(self, step: int, val_kl: float) -> None:
-        row = {"step": step, "tokens": self.tokens, "val_kl": val_kl, "s": round(time.time() - self.t0, 1),
-               "gib": round(torch.cuda.max_memory_allocated() / 2**30, 1)}
+        row = {
+            "step": step,
+            "tokens": self.tokens,
+            "val_kl": val_kl,
+            "s": round(time.time() - self.t0, 1),
+            "gib": round(torch.cuda.max_memory_allocated() / 2**30, 1),
+        }
         print(f"[val] {json.dumps(row)}", flush=True)
         self.write(row)
 
@@ -474,8 +516,11 @@ class TrainLog:
         row = {"step": row["step"], "tokens": self.tokens} | row
         self.write(row)
         if row["step"] % 10 == 0:
-            print(f"[train] step {row['step']} fvu {row['fvu']:.4f} kl {row['kl']:.4f} |g| {row['grad_norm']:.3g} "
-                  f"{time.time() - self.t0:.0f}s", flush=True)
+            print(
+                f"[train] step {row['step']} fvu {row['fvu']:.4f} kl {row['kl']:.4f} |g| {row['grad_norm']:.3g} "
+                f"{time.time() - self.t0:.0f}s",
+                flush=True,
+            )
 
     def write(self, row: dict[str, float]) -> None:
         self.file.write(json.dumps(row) + "\n")
@@ -506,8 +551,12 @@ def main() -> None:
             # so OUT always holds a correction.
             if val_kl < best_val_kl and not args.no_save:
                 best_val_kl = val_kl
-                save(args.out, training.corrections, d_model,
-                     metadata | {"step": str(step), "tokens": str(log.tokens), "val_kl": str(val_kl)})
+                save(
+                    args.out,
+                    training.corrections,
+                    d_model,
+                    metadata | {"step": str(step), "tokens": str(log.tokens), "val_kl": str(val_kl)},
+                )
         if step < args.steps:
             log.train(train_step(training, data, step, args))
 

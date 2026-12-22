@@ -30,8 +30,11 @@ def setup(tmp_path_factory):
     from llamascopium import LanguageModelConfig, load_model
     from train_neuron_correction import Correction
 
-    model = load_model(LanguageModelConfig(model_name="google/gemma-2-2b", device="cuda", dtype=torch.float32,
-                                           backend="transformer_lens"))
+    model = load_model(
+        LanguageModelConfig(
+            model_name="google/gemma-2-2b", device="cuda", dtype=torch.float32, backend="transformer_lens"
+        )
+    )
     model.eval()
     for p in model.parameters():
         p.requires_grad_(False)
@@ -40,10 +43,14 @@ def setup(tmp_path_factory):
     neurons.POST_SCALE, neurons.FIXED_SCALE = "fixed", str(path)
     generator = torch.Generator().manual_seed(0)
     d_model = model.cfg.d_model
-    values = [{"W_recon": torch.eye(d_model) + 0.01 * torch.randn(d_model, d_model, generator=generator),
-               "W_skip": 0.01 * torch.randn(d_model, d_model, generator=generator),
-               "b": 0.1 * torch.randn(d_model, generator=generator)}
-              for _ in range(model.cfg.n_layers)]
+    values = [
+        {
+            "W_recon": torch.eye(d_model) + 0.01 * torch.randn(d_model, d_model, generator=generator),
+            "W_skip": 0.01 * torch.randn(d_model, d_model, generator=generator),
+            "b": 0.1 * torch.randn(d_model, generator=generator),
+        }
+        for _ in range(model.cfg.n_layers)
+    ]
     eval_modules = [neurons.NeuronReplacement(model, layer, correction=v) for layer, v in enumerate(values)]
     corrections = [Correction("recon_skip", v) for v in values]
     return model, eval_modules, corrections
@@ -78,10 +85,15 @@ def test_kl_matches_error_stats_substitution(setup):
         mlp_inputs = {}
         hooks = []
         for layer, module in enumerate(eval_modules):
-            hooks.append((f"blocks.{layer}.ln2.hook_normalized",
-                          lambda x, hook, layer=layer: mlp_inputs.__setitem__(layer, x)))
-            hooks.append((f"blocks.{layer}.hook_mlp_out",
-                          lambda y, hook, layer=layer, m=module: m.decode(m.encode(mlp_inputs[layer]))))
+            hooks.append(
+                (f"blocks.{layer}.ln2.hook_normalized", lambda x, hook, layer=layer: mlp_inputs.__setitem__(layer, x))
+            )
+            hooks.append(
+                (
+                    f"blocks.{layer}.hook_mlp_out",
+                    lambda y, hook, layer=layer, m=module: m.decode(m.encode(mlp_inputs[layer])),
+                )
+            )
         p = model(tokens)[0, :-1].float().log_softmax(-1)
         q = model.run_with_hooks(tokens, fwd_hooks=hooks)[0, :-1].float().log_softmax(-1)
     assert got == pytest.approx(float((p.exp() * (p - q)).sum()), rel=1e-3)
