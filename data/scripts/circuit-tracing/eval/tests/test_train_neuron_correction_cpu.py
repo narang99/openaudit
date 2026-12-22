@@ -1,0 +1,141 @@
+"""Checks of the KL trainer's parts that need no model, on small tensors. Runs on a CPU.
+
+  .venv/bin/python -m pytest eval/tests/test_train_neuron_correction_cpu.py
+"""
+
+from __future__ import annotations
+
+import math
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from train_neuron_correction import (  # noqa: E402
+    TRAINED,
+    Correction,
+    fvu_sample,
+    kl_sum,
+    layer_fvu,
+    learning_rate,
+    scored_positions,
+)
+
+D = 4
+
+
+def random_start(seed: int = 0) -> dict[str, torch.Tensor]:
+    g = torch.Generator().manual_seed(seed)
+    return {"W_recon": torch.randn(D, D, generator=g), "W_skip": torch.randn(D, D, generator=g),
+            "b": torch.randn(D, generator=g)}
+
+
+@pytest.mark.parametrize("mode", sorted(TRAINED))
+def test_correction_matches_its_formula(mode):
+    start = random_start()
+    correction = Correction(mode, start, device="cpu")
+    y, x = torch.randn(3, D), torch.randn(3, D)
+    want = {
+        "recon": y @ start["W_recon"] + start["b"],
+        "recon_skip": y @ start["W_recon"] + x @ start["W_skip"] + start["b"],
+        "skip": y + x @ start["W_skip"] + start["b"],
+        "linear": x @ start["W_skip"] + start["b"],
+    }[mode]
+    got = correction(None if mode == "linear" else y, x)
+    assert torch.allclose(got, want, atol=1e-6)
+    assert [name for name, _ in correction.named_parameters()] == list(TRAINED[mode])
+
+
+@pytest.mark.parametrize("mode", sorted(TRAINED))
+def test_saved_tensors_give_the_same_output_with_the_full_formula(mode):
+    """The saved W_recon, W_skip and b, used as out = y W_recon + x W_skip + b, give what the module gives."""
+    correction = Correction(mode, random_start(), device="cpu")
+    saved = correction.all_tensors(D)
+    y, x = torch.randn(3, D), torch.randn(3, D)
+    full = y @ saved["W_recon"] + x @ saved["W_skip"] + saved["b"]
+    if mode == "linear":
+        full = x @ saved["W_skip"] + saved["b"]  # no neurons: W_recon is not used
+    with torch.no_grad():
+        assert torch.allclose(correction(None if mode == "linear" else y, x), full, atol=1e-6)
+
+
+def test_layer_fvu_is_squared_error_over_variance():
+    target = torch.tensor([[1.0, 0.0], [3.0, 2.0], [5.0, 4.0]])
+    out = target + torch.tensor([[1.0, 0.0], [0.0, 0.0], [0.0, -1.0]])
+    # Squared error 1 + 1 = 2. Variance around the column means (3, 2): (4 + 0 + 4) + (4 + 0 + 4) = 16.
+    assert float(layer_fvu(out, target)) == pytest.approx(2 / 16)
+    assert float(layer_fvu(target, target)) == 0.0
+    assert float(layer_fvu(target.mean(0).expand_as(target), target)) == pytest.approx(1.0)
+
+
+def toy_model(vocab: int = 7, d_model: int = D, cap: float = 3.0) -> SimpleNamespace:
+    torch.manual_seed(0)
+    unembed = torch.nn.Linear(d_model, vocab, bias=False)
+    return SimpleNamespace(unembed=unembed, ln_final=torch.nn.Identity(),
+                           cfg=SimpleNamespace(output_logits_soft_cap=cap))
+
+
+def direct_kl(model, clean, replaced, scored):
+    def log_probs(r):
+        logits = model.unembed(r)
+        cap = model.cfg.output_logits_soft_cap
+        return (cap * torch.tanh(logits / cap)).log_softmax(-1)
+
+    p, q = log_probs(clean), log_probs(replaced)
+    return ((p.exp() * (p - q)).sum(-1) * scored).sum()
+
+
+def test_chunked_kl_matches_direct_kl_in_value_and_gradient():
+    model = toy_model()
+    clean = torch.randn(2, 5, D)
+    scored = torch.tensor([[1, 1, 0, 1, 1], [1, 0, 1, 1, 0]], dtype=torch.bool)
+    replaced = (clean + 0.3 * torch.randn(2, 5, D)).requires_grad_(True)
+    chunked = kl_sum(model, clean, replaced, scored, chunk=2)  # 3 chunks, the last one short
+    (grad_chunked,) = torch.autograd.grad(chunked, replaced)
+    direct = direct_kl(model, clean, replaced, scored)
+    (grad_direct,) = torch.autograd.grad(direct, replaced)
+    assert float(chunked.detach()) == pytest.approx(float(direct.detach()), rel=1e-5)
+    assert torch.allclose(grad_chunked, grad_direct, atol=1e-6)
+
+
+def test_chunked_kl_without_gradient_is_the_value():
+    model = toy_model()
+    clean = torch.randn(1, 4, D)
+    scored = torch.ones(1, 4, dtype=torch.bool)
+    with torch.no_grad():
+        got = kl_sum(model, clean, clean + 0.1, scored, chunk=3)
+    # A small KL: float32 rounding in p * (p - q) limits agreement to about 1e-5 relative.
+    assert float(got) == pytest.approx(float(direct_kl(model, clean, clean + 0.1, scored)), rel=1e-4)
+    assert float(kl_sum(model, clean, clean, scored)) == pytest.approx(0.0, abs=1e-6)
+
+
+def test_scored_positions_skip_predictions_of_bos():
+    bos = 2
+    tokens = torch.tensor([[2, 5, 6, 2, 7, 8]])
+    # Position i predicts token i + 1. Position 2 predicts BOS, and the last position predicts nothing.
+    assert scored_positions(tokens, bos).tolist() == [[True, True, False, True, True, False]]
+
+
+def test_fvu_sample_picks_real_tokens_only():
+    bos = 2
+    tokens = torch.tensor([[2, 5, 6, 7, 2, 8, 9, 4]])
+    assert fvu_sample(tokens, bos, 0).equal(tokens.ne(bos))
+    torch.manual_seed(0)
+    picked = fvu_sample(tokens, bos, 3)
+    assert int(picked.sum()) == 3
+    assert not (picked & tokens.eq(bos)).any()
+
+
+def test_learning_rate_warms_up_then_decays_to_zero():
+    peak, warmup, steps = 1e-2, 10, 110
+    assert learning_rate(0, peak, warmup, steps) == pytest.approx(peak / 10)
+    assert learning_rate(9, peak, warmup, steps) == pytest.approx(peak)
+    assert learning_rate(10, peak, warmup, steps) == pytest.approx(peak)
+    assert learning_rate(60, peak, warmup, steps) == pytest.approx(peak / 2)
+    assert learning_rate(110, peak, warmup, steps) == pytest.approx(0.0, abs=1e-12)
+    assert all(learning_rate(s + 1, peak, warmup, steps) <= learning_rate(s, peak, warmup, steps) for s in range(10, 110))
+    assert not math.isnan(learning_rate(5, peak, warmup, warmup))

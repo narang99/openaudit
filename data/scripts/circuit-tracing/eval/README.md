@@ -51,5 +51,6 @@ per-prompt `scores.jsonl` and `summary.json` with means per part, category and l
 .venv/bin/python eval/recon_ev.py --replacement neurons --replacement transcoders:runs/plt
 .venv/bin/python -m pytest eval/tests/test_neurons.py           # needs a GPU
 .venv/bin/python -m pytest eval/tests/test_train_neuron_correction.py   # needs a GPU
+.venv/bin/python -m pytest eval/tests/test_train_neuron_correction_cpu.py
 pytest eval/tests/test_scores.py                                # in a venv with circuit-tracer
 ```
