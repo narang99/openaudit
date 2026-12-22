@@ -55,8 +55,16 @@ ARMS = {
 }
 """Each arm's correction folder under --runs. `neurons` has no correction."""
 
-KNOWN_KL = {"neurons": 6.821, "recon": 4.326, "skip": 1.705, "recon_skip": 1.575, "linear": 4.529,
-            "recon-kl": 0.541, "recon_skip-kl": 0.354, "linear-kl": 1.191}
+KNOWN_KL = {
+    "neurons": 6.821,
+    "recon": 4.326,
+    "skip": 1.705,
+    "recon_skip": 1.575,
+    "linear": 4.529,
+    "recon-kl": 0.541,
+    "recon_skip-kl": 0.354,
+    "linear-kl": 1.191,
+}
 """error_stats.py's substitution KL of each arm (TransformerLens), which the port must reproduce."""
 
 Hidden = Float[Tensor, "batch pos d_model"]
@@ -74,7 +82,11 @@ class ReplacedMlp(nn.Module):
 
     def __init__(self, layer: nn.Module, correction: dict[str, Tensor] | None, scale: float, linear: bool, k: int = 64):
         super().__init__()
-        self.mlp, self.pre_norm, self.post_norm = layer.mlp, layer.pre_feedforward_layernorm, layer.post_feedforward_layernorm
+        self.mlp, self.pre_norm, self.post_norm = (
+            layer.mlp,
+            layer.pre_feedforward_layernorm,
+            layer.post_feedforward_layernorm,
+        )
         self.correction, self.scale, self.linear, self.k = correction, scale, linear, k
 
     def forward(self, hidden: Hidden) -> Hidden:
@@ -188,10 +200,14 @@ def substitution_kl(model: Any, modules: Swap, windows: Tensor, bos: int) -> dic
 
 def check_port(arm: str, measured: dict[str, float]) -> None:
     known = KNOWN_KL.get(arm)
-    print(f"[check] {arm} KL {measured['kl_openaudit']:.3f} (known {known}), top-1 {measured['top1_openaudit']:.3f}; "
-          f"with Gemma's own output: KL {measured['kl']:.3f}, top-1 {measured['top1']:.3f}", flush=True)
-    assert known is None or abs(measured["kl_openaudit"] - known) < 0.05 * known + 0.01, \
+    print(
+        f"[check] {arm} KL {measured['kl_openaudit']:.3f} (known {known}), top-1 {measured['top1_openaudit']:.3f}; "
+        f"with Gemma's own output: KL {measured['kl']:.3f}, top-1 {measured['top1']:.3f}",
+        flush=True,
+    )
+    assert known is None or abs(measured["kl_openaudit"] - known) < 0.05 * known + 0.01, (
         f"{arm}: the port does not reproduce the known KL"
+    )
 
 
 # --- Benchmarks ---------------------------------------------------------------------------------------------
@@ -199,13 +215,18 @@ def check_port(arm: str, measured: dict[str, float]) -> None:
 
 def benchmark_configs(group: str, limit: int | None, out: Path) -> list[BenchmarkConfig]:
     """The items of each benchmark: all of them for ARC and WinoGrande, a fixed subsample for the rest."""
+
     def n(items: int) -> int:
         return min(items, limit) if limit else items
 
     if group == "mc":
-        return [Mmlu(n_items=n(4000), batch_size=16), Arc(subset="easy", n_items=n(2376), batch_size=64),
-                Arc(subset="challenge", n_items=n(1172), batch_size=64), HellaSwag(n_items=n(2000), batch_size=32),
-                WinoGrande(n_items=n(1267), batch_size=64)]
+        return [
+            Mmlu(n_items=n(4000), batch_size=16),
+            Arc(subset="easy", n_items=n(2376), batch_size=64),
+            Arc(subset="challenge", n_items=n(1172), batch_size=64),
+            HellaSwag(n_items=n(2000), batch_size=32),
+            WinoGrande(n_items=n(1267), batch_size=64),
+        ]
     problems = out / "humaneval.jsonl"
     rows = load_dataset("openai/openai_humaneval", split="test")
     problems.write_text("".join(json.dumps(dict(r)) + "\n" for r in rows))
@@ -226,7 +247,9 @@ def prepared_with_bos(config: BenchmarkConfig, tokenizer: Any) -> Benchmark:
 
 def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--runs", type=Path, required=True, help="Folder with the correction folders and the post-norm scale")
+    ap.add_argument(
+        "--runs", type=Path, required=True, help="Folder with the correction folders and the post-norm scale"
+    )
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--group", choices=["mc", "gen"], required=True)
     ap.add_argument("--limit", type=int, help="At most this many items per benchmark (for a quick check)")
@@ -240,8 +263,14 @@ def main() -> None:
     torch.backends.cuda.matmul.allow_tf32 = True
     tokenizer = AutoTokenizer.from_pretrained(args.model)
     # Gemma 2 needs eager attention: the other implementations skip its attention softcap.
-    model = AutoModelForCausalLM.from_pretrained(args.model, dtype=torch.bfloat16, attn_implementation="eager").cuda().eval()
-    benchmarks = [prepared_with_bos(config, tokenizer) for config in benchmark_configs(args.group, args.limit, args.out)]
+    model = (
+        AutoModelForCausalLM.from_pretrained(args.model, dtype=torch.bfloat16, attn_implementation="eager")
+        .cuda()
+        .eval()
+    )
+    benchmarks = [
+        prepared_with_bos(config, tokenizer) for config in benchmark_configs(args.group, args.limit, args.out)
+    ]
     windows = pile_windows(tokenizer)
 
     results: dict[str, dict] = {"kl_check": {}, "benchmarks": {}}
@@ -258,9 +287,13 @@ def main() -> None:
                 scores = benchmark.evaluate(model, tokenizer)
             item_scores[benchmark.name][arm] = scores.model_dump()
             intact = item_scores[benchmark.name]["intact"]["metrics"]
-            changes = {metric: paired_change(intact[metric], items).model_dump() for metric, items in scores.metrics.items()}
+            changes = {
+                metric: paired_change(intact[metric], items).model_dump() for metric, items in scores.metrics.items()
+            }
             results["benchmarks"].setdefault(benchmark.name, {})[arm] = changes
-            summary = ", ".join(f"{m} {c['ablated']:.1f}% ({c['change']:+.1f} ± {1.96 * c['sem']:.1f})" for m, c in changes.items())
+            summary = ", ".join(
+                f"{m} {c['ablated']:.1f}% ({c['change']:+.1f} ± {1.96 * c['sem']:.1f})" for m, c in changes.items()
+            )
             print(f"[bench] {benchmark.name} {arm}: {summary} {time.time() - t0:.0f}s", flush=True)
             (args.out / f"{benchmark.name}_items.json").write_text(json.dumps(item_scores[benchmark.name]))
             (args.out / f"benchmarks_{args.group}.json").write_text(json.dumps(results, indent=2))

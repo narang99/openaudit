@@ -54,8 +54,12 @@ class HumanEvalBenchmark:
         print(f"[humaneval] {len(self.problems)} problems from {self.cfg.problems}")
 
     def evaluate(self, model: PreTrainedModel, tokenizer: PreTrainedTokenizerBase) -> ItemScores:
-        completions = greedy_replies(model, tokenizer, self.prompts, self.cfg.max_new_tokens, self.cfg.batch_size, STOP_STRINGS)
+        completions = greedy_replies(
+            model, tokenizer, self.prompts, self.cfg.max_new_tokens, self.cfg.batch_size, STOP_STRINGS
+        )
         return ItemScores(
-            metrics={"pass": [passes(program(p, c), self.cfg.test_timeout) for p, c in zip(self.problems, completions)]},
+            metrics={
+                "pass": [passes(program(p, c), self.cfg.test_timeout) for p, c in zip(self.problems, completions)]
+            },
             samples=completions,
         )

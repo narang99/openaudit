@@ -101,7 +101,13 @@ class StopOnStrings(StoppingCriteria):
     - The stop string stays in the output. `cut_at_stop` removes it.
     """
 
-    def __init__(self, tokenizer: PreTrainedTokenizerBase, prompt_width: int, stops: list[str] = STOP_STRINGS, tail_tokens: int = 12):
+    def __init__(
+        self,
+        tokenizer: PreTrainedTokenizerBase,
+        prompt_width: int,
+        stops: list[str] = STOP_STRINGS,
+        tail_tokens: int = 12,
+    ):
         self.tokenizer = tokenizer
         self.prompt_width = prompt_width
         self.stops = stops
@@ -126,12 +132,18 @@ def greedy_replies(
     stops: list[str] = STOP_STRINGS,
 ) -> list[str]:
     """Rows are batched longest first; replies come back in prompt order, cut at the first stop string."""
-    batched = batches(prompts, tokenizer.pad_token_id, batch_size, model.device, side="left", order=longest_first(prompts))
+    batched = batches(
+        prompts, tokenizer.pad_token_id, batch_size, model.device, side="left", order=longest_first(prompts)
+    )
     return map_rows(batched, lambda batch: batch_replies(model, tokenizer, batch, max_new_tokens, stops))
 
 
 def batch_replies(
-    model: PreTrainedModel, tokenizer: PreTrainedTokenizerBase, batch: Batch, max_new_tokens: int, stops: list[str] = STOP_STRINGS
+    model: PreTrainedModel,
+    tokenizer: PreTrainedTokenizerBase,
+    batch: Batch,
+    max_new_tokens: int,
+    stops: list[str] = STOP_STRINGS,
 ) -> list[str]:
     """Greedy replies of one left-padded batch, without end tokens and cut at the first stop string."""
     width = batch.input_ids.shape[1]

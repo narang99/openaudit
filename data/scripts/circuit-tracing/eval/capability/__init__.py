@@ -1,7 +1,8 @@
 """Capability benchmarks, scored per item, on whatever model they are handed: intact, or with its MLPs replaced.
 
-From https://github.com/narang99/ranges (commit c97af5d, `src/ranges/benchmarks`), by the same author, copied
-with only its imports changed: the settings classes are in `config.py`, and the batching helpers in `batching.py`.
+From https://github.com/narang99/ranges (commit c97af5d, `src/ranges/benchmarks`), by the same author. Only the
+imports change (the settings classes are in `config.py`, the batching helpers in `batching.py`), and the code is
+formatted with ruff at 120 columns.
 eval/capability_benchmarks.py runs them on Gemma 2 2B with every MLP replaced by the neuron baseline.
 
 - `Benchmark` is the protocol. A benchmark never knows about ablation: the driver wraps `evaluate` in an ablation.

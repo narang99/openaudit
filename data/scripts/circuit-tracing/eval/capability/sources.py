@@ -105,7 +105,9 @@ def mmlu(shots: int) -> list[MCItem]:
             dev.setdefault(row["subject"], []).append(row)
     items = []
     for row in test:
-        examples = "".join(f"{mmlu_question(r)} {LETTERS[r['answer']]}\n\n" for r in dev.get(row["subject"], [])[:shots])
+        examples = "".join(
+            f"{mmlu_question(r)} {LETTERS[r['answer']]}\n\n" for r in dev.get(row["subject"], [])[:shots]
+        )
         context = mmlu_header(row["subject"]) + examples + mmlu_question(row)
         items.append(MCItem(options=[Option(context, f" {letter}") for letter in LETTERS], answer=row["answer"]))
     return items

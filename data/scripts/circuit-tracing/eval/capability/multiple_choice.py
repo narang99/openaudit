@@ -130,11 +130,15 @@ def summed_continuation_log_probs(model: PreTrainedModel, batch: ReadBatch) -> F
 
 
 @torch.no_grad()
-def continuation_log_probs(model: PreTrainedModel, rows: list[TokenizedOption], pad_id: int, batch_size: int) -> list[float]:
+def continuation_log_probs(
+    model: PreTrainedModel, rows: list[TokenizedOption], pad_id: int, batch_size: int
+) -> list[float]:
     """Summed log-probability of each row's continuation. Rows are batched longest first, to waste little padding."""
     tokens = [r.context + r.continuation for r in rows]
     batched = batches(tokens, pad_id, batch_size, model.device, order=longest_first(tokens))
-    return map_rows(batched, lambda batch: summed_continuation_log_probs(model, continuation_batch(batch, rows)).tolist())
+    return map_rows(
+        batched, lambda batch: summed_continuation_log_probs(model, continuation_batch(batch, rows)).tolist()
+    )
 
 
 def argmax(values: list[float]) -> int:

@@ -33,7 +33,9 @@ def chunks[T](items: Sequence[T], size: int) -> Iterator[list[T]]:
         yield list(items[start : start + size])
 
 
-def padded(rows: list[list[int]], pad_id: int, side: Side = "right") -> tuple[Int[Tensor, "batch seq"], Int[Tensor, "batch seq"]]:
+def padded(
+    rows: list[list[int]], pad_id: int, side: Side = "right"
+) -> tuple[Int[Tensor, "batch seq"], Int[Tensor, "batch seq"]]:
     """(input_ids, attention_mask), padded to the longest row."""
     width = max(len(r) for r in rows)
     ids = torch.full((len(rows), width), pad_id, dtype=torch.long)
