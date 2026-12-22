@@ -202,9 +202,17 @@ def replaced_mlps(model: Any, neurons: list[NeuronWeights], corrections: list[Co
     deleting it on exit brings the class method back. The exit runs even on an error, so the model is never left
     replaced.
 
+    apply_mlp receives ln2's output, which is multiplied by ln2's weight. NeuronWeights applies that weight itself
+    (the eval and the FVU term read ln2.hook_normalized, before it), so ln2 is swapped for the same norm without its
+    weight. Hooks added inside the context do not reach the swapped norms.
+
     recompute: checkpoint each block. It needs far less memory and one more forward pass.
     """
+    from transformer_lens.components import RMSNormPre
+
+    norms = [block.ln2 for block in model.blocks]
     for block, weights, correction in zip(model.blocks, neurons, corrections):
+        block.ln2 = RMSNormPre(block.ln2.cfg)
         block.apply_mlp = partial(replaced_mlp, weights, correction)
         if recompute:
             # Checkpoint the block's original forward (the class's), not block.forward, which is this wrapper.
@@ -213,7 +221,8 @@ def replaced_mlps(model: Any, neurons: list[NeuronWeights], corrections: list[Co
     try:
         yield
     finally:
-        for block in model.blocks:
+        for block, norm in zip(model.blocks, norms):
+            block.ln2 = norm
             del block.apply_mlp
             if recompute:
                 del block.forward
@@ -229,29 +238,28 @@ def next_token_log_probs(model: Any, residual: Residual) -> Float[Tensor, "batch
     return F.log_softmax(cap * torch.tanh(logits / cap) if cap > 0 else logits, -1)
 
 
+def chunk_kl(model: Any, clean: Residual, replaced: Residual, scored: Positions) -> Tensor:
+    """Sum over the scored positions of KL(clean || replaced), for one chunk of positions."""
+    with torch.no_grad():
+        p = next_token_log_probs(model, clean)
+    q = next_token_log_probs(model, replaced)
+    # F.kl_div(input, target) is KL(target || input): the replaced model goes first.
+    return (F.kl_div(q, p, log_target=True, reduction="none").sum(-1) * scored).sum()
+
+
 def kl_sum(model: Any, clean: Residual, replaced: Residual, scored: Positions, chunk: int = 256) -> Tensor:
     """Sum over scored positions of KL(clean || replaced), from the two final residual streams.
 
-    The full-vocabulary tensors are large (256k entries per position), so the KL runs in chunks of positions.
-    Each chunk's gradient is taken here and handed to `replaced` through a surrogate term: it is zero in value
-    and has the KL's gradient, so one backward pass later reaches every layer.
+    The full-vocabulary tensors are large (256k entries per position), so the KL runs in chunks of positions,
+    each checkpointed: autograd keeps only the chunk's inputs, and recomputes the chunk's output head in the
+    backward pass. Peak memory is one chunk's, for one more pass through the head.
     """
     total = replaced.new_zeros((), dtype=torch.float32)
-    grad = torch.zeros_like(replaced)
     for start in range(0, replaced.shape[1], chunk):
         positions = slice(start, start + chunk)
-        with torch.no_grad():
-            p = next_token_log_probs(model, clean[:, positions])
-        replaced_chunk = replaced[:, positions].detach().requires_grad_(replaced.requires_grad)
-        q = next_token_log_probs(model, replaced_chunk)
-        kl = ((p.exp() * (p - q)).sum(-1) * scored[:, positions]).sum()
-        if replaced.requires_grad:
-            (grad[:, positions],) = torch.autograd.grad(kl, replaced_chunk)
-        total = total + kl.detach()
-    if not replaced.requires_grad:
-        return total
-    surrogate = (replaced.float() * grad.float()).sum()
-    return total + surrogate - surrogate.detach()
+        chunk_inputs = (clean[:, positions], replaced[:, positions], scored[:, positions])
+        total = total + checkpoint(chunk_kl, model, *chunk_inputs, use_reentrant=False)
+    return total
 
 
 def scored_positions(tokens: Tokens, bos: int) -> Positions:
@@ -340,11 +348,12 @@ def backward_kl_loss(
     return float(kl)
 
 
-def learning_rate(step: int, peak: float, warmup: int, steps: int) -> float:
-    """Linear warmup to `peak`, then cosine decay to 0 at `steps`."""
+def learning_rate(step: int, peak: float, warmup: int, total_steps: int) -> float:
+    """Linear warmup to `peak`, then cosine decay to 0 at `total_steps` (warmup included)."""
     if step < warmup:
         return peak * (step + 1) / warmup
-    return peak * 0.5 * (1 + math.cos(math.pi * (step - warmup) / max(1, steps - warmup)))
+    progress = (step - warmup) / max(1, total_steps - warmup)  # 0 at the end of warmup, 1 at the last step
+    return peak * 0.5 * (1 + math.cos(math.pi * progress))
 
 
 # --- Setup and saving ---------------------------------------------------------------------------------------

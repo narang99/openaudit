@@ -19,6 +19,7 @@ from train_neuron_correction import (  # noqa: E402
     TRAINED,
     Correction,
     NeuronWeights,
+    corrected_output,
     fvu_sample,
     kl_sum,
     layer_fvu,
@@ -138,14 +139,15 @@ def test_fvu_sample_picks_real_tokens_only():
 
 
 def test_learning_rate_warms_up_then_decays_to_zero():
-    peak, warmup, steps = 1e-2, 10, 110
-    assert learning_rate(0, peak, warmup, steps) == pytest.approx(peak / 10)
-    assert learning_rate(9, peak, warmup, steps) == pytest.approx(peak)
-    assert learning_rate(10, peak, warmup, steps) == pytest.approx(peak)
-    assert learning_rate(60, peak, warmup, steps) == pytest.approx(peak / 2)
-    assert learning_rate(110, peak, warmup, steps) == pytest.approx(0.0, abs=1e-12)
+    peak, warmup, total_steps = 1e-2, 10, 110
+    assert learning_rate(0, peak, warmup, total_steps) == pytest.approx(peak / 10)
+    assert learning_rate(9, peak, warmup, total_steps) == pytest.approx(peak)
+    assert learning_rate(10, peak, warmup, total_steps) == pytest.approx(peak)
+    assert learning_rate(60, peak, warmup, total_steps) == pytest.approx(peak / 2)
+    assert learning_rate(110, peak, warmup, total_steps) == pytest.approx(0.0, abs=1e-12)
     assert all(
-        learning_rate(s + 1, peak, warmup, steps) <= learning_rate(s, peak, warmup, steps) for s in range(10, 110)
+        learning_rate(s + 1, peak, warmup, total_steps) <= learning_rate(s, peak, warmup, total_steps)
+        for s in range(10, 110)
     )
     assert not math.isnan(learning_rate(5, peak, warmup, warmup))
 
@@ -194,13 +196,26 @@ def test_sparse_neuron_output_gradient_flows_through_the_kept_neurons_only():
 
 
 class ToyBlock(torch.nn.Module):
-    """Stands in for a TransformerLens block: forward adds apply_mlp's output to the residual stream."""
+    """Stands in for a TransformerLens block: residual + apply_mlp(ln2(residual)), with a norm weight that is not 1."""
+
+    def __init__(self, seed: int = 5):
+        super().__init__()
+        from transformer_lens.components import RMSNorm
+
+        self.ln2 = RMSNorm({"d_model": D, "n_layers": 1, "n_ctx": 8, "d_head": 1, "act_fn": "gelu"})
+        with torch.no_grad():
+            self.ln2.w.copy_(torch.rand(D, generator=torch.Generator().manual_seed(seed)) + 0.5)
 
     def apply_mlp(self, x: torch.Tensor) -> torch.Tensor:
         return torch.zeros_like(x)
 
     def forward(self, residual: torch.Tensor) -> torch.Tensor:
-        return residual + self.apply_mlp(residual)
+        return residual + self.apply_mlp(self.ln2(residual))
+
+
+def rms_normalized(x: torch.Tensor) -> torch.Tensor:
+    """What ln2.hook_normalized holds: x over its root mean square, before the weight."""
+    return x / (x.pow(2).mean(-1, keepdim=True) + 1e-5).sqrt()
 
 
 @pytest.mark.parametrize("recompute", [False, True])
@@ -212,11 +227,25 @@ def test_replaced_mlps_swaps_the_mlp_and_restores_it(recompute):
     with replaced_mlps(model, weights, corrections, recompute=recompute):
         out = model.blocks[1](model.blocks[0](x))
         out.sum().backward()
-    after_first = x + corrections[0](None, x)
-    assert torch.allclose(out, after_first + corrections[1](None, after_first), atol=1e-5)
+    after_first = x + corrections[0](None, rms_normalized(x))
+    assert torch.allclose(out, after_first + corrections[1](None, rms_normalized(after_first)), atol=1e-5)
     assert corrections[0].W_skip.grad is not None and corrections[1].W_skip.grad is not None
     assert all("apply_mlp" not in vars(b) and "forward" not in vars(b) for b in model.blocks)
+    assert all(hasattr(b.ln2, "w") for b in model.blocks)
     assert torch.equal(model.blocks[0](x), x)
+
+
+def test_replaced_mlps_applies_the_norm_weight_once():
+    """The KL path (through apply_mlp) gives the same MLP output as the FVU path (from hook_normalized)."""
+    block = ToyBlock()
+    weights = toy_neurons(post_norm=True)
+    weights.ln_in_w = block.ln2.w.detach().clone()
+    correction = Correction("recon_skip", random_start(), device="cpu")
+    x = torch.randn(3, D, generator=torch.Generator().manual_seed(6))
+    with replaced_mlps(SimpleNamespace(blocks=[block]), [weights], [correction]):
+        through_apply_mlp = block(x) - x
+    from_hook_normalized = corrected_output(weights, correction, rms_normalized(x))
+    assert torch.allclose(through_apply_mlp, from_hook_normalized, atol=1e-5)
 
 
 def test_replaced_mlps_restores_the_model_after_an_error():
