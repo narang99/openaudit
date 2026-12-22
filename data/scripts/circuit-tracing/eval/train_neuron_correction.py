@@ -344,7 +344,11 @@ def backward_kl_loss(
         with autocast():
             replaced = model(tokens, stop_at_layer=model.cfg.n_layers)
         kl = kl_sum(model, clean, replaced, scored) / scored.sum()
-        (kl_weight * fvu / max(float(kl), 1e-6) * kl * scale).backward()
+        # The KL term's weight, sized so the term equals kl_weight * FVU. A constant: fvu and float(kl) are Python
+        # numbers, so it is not in the gradient path. If it were, FVU / KL * KL would be FVU, and the KL's gradient
+        # would cancel out.
+        kl_scale = kl_weight * fvu / max(float(kl), 1e-6)
+        (kl_scale * kl * scale).backward()
     return float(kl)
 
 
