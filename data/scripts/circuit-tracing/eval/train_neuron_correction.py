@@ -45,6 +45,8 @@ import sys
 import time
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
+from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -91,12 +93,17 @@ class Correction(nn.Module):
             self.register_parameter(name, nn.Parameter(start[name].float().to(device).clone()))
 
     def forward(self, neuron_output: MlpOutput | None, mlp_input: MlpInput) -> MlpOutput:
-        out = self.b
-        if self.mode != "linear":
-            out = out + (neuron_output if self.mode == "skip" else neuron_output @ self.W_recon)
-        if self.mode != "recon":
-            out = out + mlp_input @ self.W_skip
-        return out
+        y, x = neuron_output, mlp_input
+        match self.mode:
+            case "recon":
+                return self.b + y @ self.W_recon
+            case "recon_skip":
+                return self.b + y @ self.W_recon + x @ self.W_skip
+            case "skip":
+                return self.b + y + x @ self.W_skip
+            case "linear":
+                return self.b + x @ self.W_skip
+        raise ValueError(f"unknown mode {self.mode}")
 
     def all_tensors(self, d_model: int) -> dict[str, Tensor]:
         """W_recon, W_skip and b, trained or fixed, as fit_neuron_correction.py writes them."""
@@ -347,93 +354,164 @@ def parse_args() -> argparse.Namespace:
     return ap.parse_args()
 
 
-# --- Main loop ----------------------------------------------------------------------------------------------
+# --- Main loop ---------------------------------------------------------------------------------------------
+
+
+@dataclass
+class Training:
+    """What every training step uses: the model, its neurons, and the corrections with their optimizers."""
+
+    model: Any
+    neurons: list[Any]
+    corrections: list[Correction]
+    optimizers: list[torch.optim.Optimizer]
+    autocast: Autocast
+
+    @property
+    def params(self) -> list[nn.Parameter]:
+        return trained_params(self.corrections)
+
+
+def trained_params(corrections: list[Correction]) -> list[nn.Parameter]:
+    return [p for correction in corrections for p in correction.parameters()]
+
+
+def frozen_model(name: str) -> Any:
+    """Gemma in TransformerLens, in bfloat16, with no gradients for its own weights."""
+    from llamascopium import LanguageModelConfig, load_model
+
+    model = load_model(LanguageModelConfig(model_name=name, device="cuda", dtype=torch.bfloat16, backend="transformer_lens"))
+    model.eval()
+    for p in model.parameters():
+        p.requires_grad_(False)
+    return model
+
+
+def start_training(args: argparse.Namespace) -> Training:
+    from neurons import NeuronReplacement
+
+    model = frozen_model(args.model)
+    n_layers, d_model = model.cfg.n_layers, model.cfg.d_model
+    neurons = [NeuronReplacement(model, layer, top_k=args.top_k) for layer in range(n_layers)]
+    assert all(n.fixed_scale is not None for n in neurons if n.post_norm), "set NEURON_POST_SCALE=fixed and NEURON_FIXED_SCALE"
+    corrections = start_corrections(args.init, args.mode, n_layers, d_model)
+    autocast = partial(torch.autocast, "cuda", dtype=torch.bfloat16, enabled=args.autocast)
+    return Training(model, neurons, corrections, optimizers(trained_params(corrections), args.lr), autocast)
+
+
+@torch.no_grad()
+def mlp_activations(model: Any, tokens: Tokens) -> tuple[Residual, list[MlpInput], list[MlpOutput]]:
+    """One forward pass of the real model: the final residual stream, and every layer's MLP input and output."""
+    n_layers = model.cfg.n_layers
+    input_hooks = [f"blocks.{layer}.ln2.hook_normalized" for layer in range(n_layers)]
+    output_hooks = [f"blocks.{layer}.hook_mlp_out" for layer in range(n_layers)]
+    caught: dict[str, Tensor] = {}
+
+    def catch(value: Tensor, hook: Any) -> None:
+        caught[hook.name] = value
+
+    clean = model.run_with_hooks(tokens, stop_at_layer=n_layers, fwd_hooks=[(h, catch) for h in input_hooks + output_hooks])
+    return clean, [caught[h] for h in input_hooks], [caught[h] for h in output_hooks]
+
+
+def backward_micro_batch(training: Training, tokens: Tokens, args: argparse.Namespace) -> tuple[float, float]:
+    """Accumulate one forward pass's share of the step's gradient. Returns its FVU and KL."""
+    model, scale = training.model, 1 / args.accum
+    clean, mlp_inputs, mlp_outputs = mlp_activations(model, tokens)
+    sample = fvu_sample(tokens, model.tokenizer.bos_token_id, args.fvu_tokens)
+    mlp_inputs = [x[sample] for x in mlp_inputs]
+    mlp_outputs = [y[sample] for y in mlp_outputs]
+    fvu = backward_reconstruction_loss(training.neurons, training.corrections, mlp_inputs, mlp_outputs, scale,
+                                       training.autocast)
+    del mlp_inputs, mlp_outputs
+    if not args.kl_weight:
+        return fvu, 0.0
+    kl = backward_kl_loss(model, training.neurons, training.corrections, tokens, clean, fvu, args.kl_weight, scale,
+                          training.autocast, args.recompute)
+    return fvu, kl
+
+
+def train_step(training: Training, data: Iterator[Tokens], step: int, args: argparse.Namespace) -> dict[str, float]:
+    """Set the learning rate, accumulate --accum forward passes, update the corrections. Returns the log row."""
+    lr = learning_rate(step, args.lr, args.warmup, args.steps)
+    for opt in training.optimizers:
+        for group in opt.param_groups:
+            group["lr"] = lr
+    fvu_step = kl_step = 0.0
+    n_tokens = 0
+    for _ in range(args.accum):
+        tokens = next(data).cuda()
+        n_tokens += int(tokens.ne(training.model.tokenizer.bos_token_id).sum())
+        fvu, kl = backward_micro_batch(training, tokens, args)
+        fvu_step += fvu / args.accum
+        kl_step += kl / args.accum
+
+    grad_norm = float(torch.nn.utils.get_total_norm([p.grad for p in training.params]))
+    assert math.isfinite(grad_norm), f"gradient is not finite at step {step}"
+    for opt in training.optimizers:
+        opt.step()
+        opt.zero_grad(set_to_none=True)
+    return {"step": step, "new_tokens": n_tokens, "fvu": fvu_step, "kl": kl_step, "grad_norm": grad_norm, "lr": lr}
+
+
+class TrainLog:
+    """train.jsonl in the output folder (every row), and progress lines on stdout."""
+
+    def __init__(self, out: Path):
+        out.mkdir(parents=True, exist_ok=True)
+        self.file = (out / "train.jsonl").open("w")
+        self.t0 = time.time()
+        self.tokens = 0
+
+    def validation(self, step: int, val_kl: float) -> None:
+        row = {"step": step, "tokens": self.tokens, "val_kl": val_kl, "s": round(time.time() - self.t0, 1),
+               "gib": round(torch.cuda.max_memory_allocated() / 2**30, 1)}
+        print(f"[val] {json.dumps(row)}", flush=True)
+        self.write(row)
+
+    def train(self, row: dict[str, float]) -> None:
+        self.tokens += row.pop("new_tokens")
+        row = {"step": row["step"], "tokens": self.tokens} | row
+        self.write(row)
+        if row["step"] % 10 == 0:
+            print(f"[train] step {row['step']} fvu {row['fvu']:.4f} kl {row['kl']:.4f} |g| {row['grad_norm']:.3g} "
+                  f"{time.time() - self.t0:.0f}s", flush=True)
+
+    def write(self, row: dict[str, float]) -> None:
+        self.file.write(json.dumps(row) + "\n")
+        self.file.flush()
+
+    def close(self, steps: int, out: Path) -> None:
+        self.file.close()
+        print(f"[train] done: {steps} steps, {self.tokens:,} tokens, {time.time() - self.t0:.0f}s -> {out}", flush=True)
 
 
 def main() -> None:
     args = parse_args()
-
-    from llamascopium import LanguageModelConfig, load_model
-    from neurons import NeuronReplacement
-
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.manual_seed(0)
-    model = load_model(LanguageModelConfig(model_name=args.model, device="cuda", dtype=torch.bfloat16,
-                                           backend="transformer_lens"))
-    model.eval()
-    for p in model.parameters():
-        p.requires_grad_(False)
-    n_layers, d_model, bos = model.cfg.n_layers, model.cfg.d_model, model.tokenizer.bos_token_id
-    neurons = [NeuronReplacement(model, layer, top_k=args.top_k) for layer in range(n_layers)]
-    assert all(n.fixed_scale is not None for n in neurons if n.post_norm), "set NEURON_POST_SCALE=fixed and NEURON_FIXED_SCALE"
-
-    corrections = start_corrections(args.init, args.mode, n_layers, d_model)
-    params = [p for correction in corrections for p in correction.parameters()]
-    opts = optimizers(params, args.lr)
-    val = validation_windows(model.tokenizer)
-    data = training_windows(model.tokenizer, args.ctx, args.batch)
-    input_hooks = [f"blocks.{layer}.ln2.hook_normalized" for layer in range(n_layers)]
-    output_hooks = [f"blocks.{layer}.hook_mlp_out" for layer in range(n_layers)]
-
-    def autocast() -> AbstractContextManager:
-        return torch.autocast("cuda", dtype=torch.bfloat16, enabled=args.autocast)
-
+    training = start_training(args)
+    tokenizer, d_model = training.model.tokenizer, training.model.cfg.d_model
+    val = validation_windows(tokenizer)
+    data = training_windows(tokenizer, args.ctx, args.batch)
     metadata = {k: str(v) for k, v in vars(args).items()} | {"trainer": "train_neuron_correction.py"}
-    args.out.mkdir(parents=True, exist_ok=True)
-    log = (args.out / "train.jsonl").open("w")
-    tokens_seen, t0, best_val_kl = 0, time.time(), math.inf
+    log = TrainLog(args.out)
+    best_val_kl = math.inf
 
     for step in range(args.steps + 1):
         if step % args.val_every == 0 or step == args.steps:
-            row = {"step": step, "tokens": tokens_seen, "val_kl": validation_kl(model, neurons, corrections, val, args.batch),
-                   "s": round(time.time() - t0, 1), "gib": round(torch.cuda.max_memory_allocated() / 2**30, 1)}
-            print(f"[val] {json.dumps(row)}", flush=True)
-            log.write(json.dumps(row) + "\n")
-            log.flush()
+            val_kl = validation_kl(training.model, training.neurons, training.corrections, val, args.batch)
+            log.validation(step, val_kl)
             # Keep the step with the lowest validation KL: at high learning rates the KL can spike. Step 0 counts,
             # so OUT always holds a correction.
-            if row["val_kl"] < best_val_kl and not args.no_save:
-                best_val_kl = row["val_kl"]
-                save(args.out, corrections, d_model,
-                     metadata | {"step": str(step), "tokens": str(tokens_seen), "val_kl": str(best_val_kl)})
-        if step == args.steps:
-            break
+            if val_kl < best_val_kl and not args.no_save:
+                best_val_kl = val_kl
+                save(args.out, training.corrections, d_model,
+                     metadata | {"step": str(step), "tokens": str(log.tokens), "val_kl": str(val_kl)})
+        if step < args.steps:
+            log.train(train_step(training, data, step, args))
 
-        lr = learning_rate(step, args.lr, args.warmup, args.steps)
-        for opt in opts:
-            for group in opt.param_groups:
-                group["lr"] = lr
-        fvu_step = kl_step = 0.0
-        for _ in range(args.accum):
-            tokens = next(data).cuda()
-            activations: dict[str, Tensor] = {}
-            with torch.no_grad():
-                clean = model.run_with_hooks(tokens, stop_at_layer=n_layers, fwd_hooks=[
-                    (h, lambda v, hook: activations.__setitem__(hook.name, v)) for h in input_hooks + output_hooks])
-            tokens_seen += int(tokens.ne(bos).sum())
-            sample = fvu_sample(tokens, bos, args.fvu_tokens)
-            mlp_inputs = [activations.pop(h)[sample] for h in input_hooks]
-            mlp_outputs = [activations.pop(h)[sample] for h in output_hooks]
-            fvu = backward_reconstruction_loss(neurons, corrections, mlp_inputs, mlp_outputs, 1 / args.accum, autocast)
-            del mlp_inputs, mlp_outputs
-            if args.kl_weight:
-                kl = backward_kl_loss(model, neurons, corrections, tokens, clean, fvu, args.kl_weight,
-                                      1 / args.accum, autocast, args.recompute)
-                kl_step += kl / args.accum
-            fvu_step += fvu / args.accum
-
-        grad_norm = float(torch.nn.utils.get_total_norm([p.grad for p in params]))
-        assert math.isfinite(grad_norm), f"gradient is not finite at step {step}"
-        for opt in opts:
-            opt.step()
-            opt.zero_grad(set_to_none=True)
-        row = {"step": step, "tokens": tokens_seen, "fvu": fvu_step, "kl": kl_step, "grad_norm": grad_norm, "lr": lr}
-        log.write(json.dumps(row) + "\n")
-        if step % 10 == 0:
-            print(f"[train] step {step} fvu {fvu_step:.4f} kl {kl_step:.4f} |g| {grad_norm:.3g} {time.time() - t0:.0f}s", flush=True)
-
-    log.close()
-    print(f"[train] done: {args.steps} steps, {tokens_seen:,} tokens, {time.time() - t0:.0f}s -> {args.out}", flush=True)
+    log.close(args.steps, args.out)
 
 
 if __name__ == "__main__":
