@@ -31,9 +31,11 @@ Needs the fixed post-MLP norm scale on models that have that norm (see neurons.p
 
   export NEURON_POST_SCALE=fixed NEURON_FIXED_SCALE=runs/neuron-post-scale.safetensors
   .venv/bin/python eval/train_neuron_correction.py --autocast --mode recon --init runs/neuron-fits-k64-fixed/recon \\
-      --out runs/neuron-kl-k64-fixed/recon
+      --fvu-tokens 1024 --out runs/neuron-kl-k64-fixed/recon
 
-2,000 steps (33M tokens) take about 1.7 h on one RTX PRO 6000 with --autocast, at 38 GB.
+Our runs used --fvu-tokens 1024: the FVU term on a random 1,024 of the ~4,096 tokens of each forward pass (the KL
+term always uses all of them). The default is every token, as in the paper. With it, 2,000 steps (33M tokens) took
+about 1.7 h on one RTX PRO 6000 with --autocast, at 38 GB.
 """
 
 from __future__ import annotations
@@ -344,9 +346,9 @@ def backward_kl_loss(
         with autocast():
             replaced = model(tokens, stop_at_layer=model.cfg.n_layers)
         kl = kl_sum(model, clean, replaced, scored) / scored.sum()
-        # The KL term's weight, sized so the term equals kl_weight * FVU. A constant: fvu and float(kl) are Python
-        # numbers, so it is not in the gradient path. If it were, FVU / KL * KL would be FVU, and the KL's gradient
-        # would cancel out.
+        # The KL term's weight, sized so the term equals kl_weight * FVU.
+        # A constant: fvu and float(kl) are Python numbers, so it is not in the gradient path.
+        # If it were, FVU / KL * KL would be FVU, and the KL's gradient would cancel out.
         kl_scale = kl_weight * fvu / max(float(kl), 1e-6)
         (kl_scale * kl * scale).backward()
     return float(kl)
@@ -433,7 +435,11 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--batch", type=int, default=4, help="Windows per forward pass")
     ap.add_argument("--accum", type=int, default=4, help="Forward passes per step")
     ap.add_argument(
-        "--fvu-tokens", type=int, default=1024, help="Tokens per forward pass for the per-layer error (0: all)"
+        "--fvu-tokens",
+        type=int,
+        default=0,
+        help="Compute the FVU term on this many random tokens per forward pass, not all of them (default 0: all). "
+        "Our runs used 1024",
     )
     ap.add_argument(
         "--autocast", action="store_true", help="Neurons in bfloat16 in training (validation stays in float32)"
@@ -509,6 +515,8 @@ def backward_micro_batch(training: Training, tokens: Tokens, args: argparse.Name
     """Accumulate one forward pass's share of the step's gradient. Returns its FVU and KL."""
     model, scale = training.model, 1 / args.accum
     clean, mlp_inputs, mlp_outputs = mlp_activations(model, tokens)
+    # The FVU term runs on a random sample of tokens with --fvu-tokens N, not on every token: cheaper, and an average
+    # over tokens needs only a sample. By default (0) it uses every real token. The KL term always uses all tokens.
     sample = fvu_sample(tokens, model.tokenizer.bos_token_id, args.fvu_tokens)
     mlp_inputs = [x[sample] for x in mlp_inputs]
     mlp_outputs = [y[sample] for y in mlp_outputs]
